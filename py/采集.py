@@ -1,277 +1,88 @@
-# -*- coding: utf-8 -*-
-# 专属全网聚合 Python版
-# 适配常见 Cat/TVBox Python Spider
-#本地py适配
+import asyncio
+import aiohttp
+from bs4 import BeautifulSoup
+import pandas as pd
+from typing import List, Dict
 
-import json
-import requests
-import base64
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from base.spider import Spider
+class NetAggregator:
+    def __init__(self, concurrency=10):
+        self.semaphore = asyncio.Semaphore(concurrency)
+        self.results = []
+        # 模拟不同源的配置，实际需替换为真实目标URL和解析规则
+        self.sources = [
+            {"name": "SourceA", "url": "https://caiji.mgzyapi.com/api.php/provide/vod", "parser": self._parse_source_a},
+        ]
 
-
-class Spider(Spider):
-    sources = {
-        's1': {'name': '👖芒果', 'api': 'https://caiji.mgzyapi.com/api.php/provide/vod'}
-    }
-
-    headers = {
-        "User-Agent": "Mozilla/5.0"
-    }
-
-    def getName(self):
-        return "采集聚合"
-
-    def init(self, extend=""):
-        pass
-
-    def fetch(self, url, timeout=8):
-        try:
-            r = requests.get(
-                url,
-                headers=self.headers,
-                timeout=timeout,
-                verify=False
-            )
-            return r.text
-        except Exception:
-            return ""
-
-    def clean_item(self, item, source_key, source_name, is_detail=False):
-        item = dict(item)
-
-        if not is_detail:
-            item["vod_id"] = f"{source_key}@@{item.get('vod_id', '')}"
-
-        remarks = item.get("vod_remarks", "")
-        item["vod_remarks"] = f"{source_name} | {remarks}"
-
-        if item.get("vod_play_from"):
-            froms = item["vod_play_from"].split("$$$")
-            froms = [f"{source_name}-{x}" for x in froms]
-            item["vod_play_from"] = "$$$".join(froms)
-
-        item.pop("vod_down_from", None)
-        item.pop("vod_down_url", None)
-
-        return item
-
-    def homeContent(self, filter):
-        classes = []
-        filters = {}
-
-        def load_class(key, source):
-            url = f"{source['api']}?ac=list"
-            html = self.fetch(url, 4)
-
+    async def fetch(self, session: aiohttp.ClientSession, url: str) -> str:
+        """异步获取页面内容"""
+        async with self.semaphore:
             try:
-                data = json.loads(html)
-            except:
-                data = {}
+                headers = {
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+                }
+                async with session.get(url, headers=headers, timeout=10) as response:
+                    response.raise_for_status()
+                    return await response.text()
+            except Exception as e:
+                print(f"Fetch error for {url}: {e}")
+                return None
 
-            vals = [{"n": "全部(最新)", "v": ""}]
-
-            for c in data.get("class", []):
-                vals.append({
-                    "n": c.get("type_name", ""),
-                    "v": c.get("type_id", "")
+    def _parse_source_a(self, html: str) -> List[Dict]:
+        """解析源A的数据，需根据实际HTML结构调整选择器"""
+        items = []
+        if not html: return items
+        soup = BeautifulSoup(html, 'lxml')
+        # 示例：假设标题在 h2.title 中，链接在 a.href 中
+        for item in soup.select('div.news-item'):
+            title_tag = item.select_one('h2.title')
+            link_tag = item.select_one('a')
+            if title_tag and link_tag:
+                items.append({
+                    "source": "SourceA",
+                    "title": title_tag.get_text(strip=True),
+                    "url": link_tag.get('href', ''),
+                    "timestamp": "" # 实际需提取时间
                 })
+        return items
 
-            return key, vals
-
-        with ThreadPoolExecutor(max_workers=16) as executor:
-            futures = []
-
-            for key, source in self.sources.items():
-                classes.append({
-                    "type_id": key,
-                    "type_name": source["name"]
+    def _parse_source_b(self, html: str) -> List[Dict]:
+        """解析源B的数据"""
+        items = []
+        if not html: return items
+        soup = BeautifulSoup(html, 'lxml')
+        # 示例：假设数据在 article 标签中
+        for article in soup.select('article'):
+            title_tag = article.select_one('h3')
+            if title_tag:
+                items.append({
+                    "source": "SourceB",
+                    "title": title_tag.get_text(strip=True),
+                    "url": article.select_one('a').get('href', '') if article.select_one('a') else '',
+                    "timestamp": ""
                 })
+        return items
 
-                futures.append(executor.submit(load_class, key, source))
+    async def process_source(self, session: aiohttp.ClientSession, source_config: Dict):
+        """处理单个数据源"""
+        html = await self.fetch(session, source_config['url'])
+        if html:
+            parsed_data = source_config['parser'](html)
+            self.results.extend(parsed_data)
 
-            for future in as_completed(futures):
-                try:
-                    key, vals = future.result()
-
-                    filters[key] = [{
-                        "key": "cateId",
-                        "name": "分类",
-                        "value": vals
-                    }]
-                except:
-                    pass
-
-        return {
-            "class": classes,
-            "filters": filters,
-            "list": []
-        }
-
-    def categoryContent(self, tid, pg, filter, extend):
-        if tid not in self.sources:
-            return {"list": []}
-
-        source = self.sources[tid]
-
-        cate_id = ""
-        if isinstance(extend, dict):
-            cate_id = extend.get("cateId", "")
-
-        url = f"{source['api']}?ac=detail&pg={pg}"
-
-        if cate_id:
-            url += f"&t={cate_id}"
-
-        html = self.fetch(url)
-
-        try:
-            data = json.loads(html)
-        except:
-            data = {}
-
-        result = []
-
-        for item in data.get("list", []):
-            result.append(
-                self.clean_item(
-                    item,
-                    tid,
-                    source["name"],
-                    False
-                )
-            )
-
-        return {
-            "list": result,
-            "page": data.get("page", pg),
-            "pagecount": data.get("pagecount", 1),
-            "limit": data.get("limit", 20),
-            "total": data.get("total", len(result))
-        }
-
-    def detailContent(self, ids):
-        if isinstance(ids, list):
-            ids = ids[0]
-
-        if "@@" not in ids:
-            return {"list": []}
-
-        source_key, real_id = ids.split("@@", 1)
-
-        if source_key not in self.sources:
-            return {"list": []}
-
-        source = self.sources[source_key]
-
-        url = f"{source['api']}?ac=detail&ids={real_id}"
-
-        html = self.fetch(url)
-
-        try:
-            data = json.loads(html)
-        except:
-            data = {}
-
-        result = []
-
-        ad = "✈️关注裤佬Telegram频道 https://t.me/stymei"
-
-        for item in data.get("list", []):
-            cleaned = self.clean_item(
-                item,
-                source_key,
-                source["name"],
-                True
-            )
-
-            cleaned["vod_id"] = ids
-
-            # 简介末尾追加引流文案
-            content = cleaned.get("vod_content", "") or ""
-            if ad not in content:
-                cleaned["vod_content"] = f"{content}\n\n{ad}".strip()
-
-            result.append(cleaned)
-
-        return {"list": result}
-
-    def search_one(self, source_key, source, keyword, pg):
-        url = f"{source['api']}?ac=detail&wd={keyword}&pg={pg}"
-
-        html = self.fetch(url, 6)
-
-        try:
-            data = json.loads(html)
-        except:
-            data = {}
-
-        result = []
-
-        for item in data.get("list", []):
-            result.append(
-                self.clean_item(
-                    item,
-                    source_key,
-                    source["name"],
-                    False
-                )
-            )
-
-        return {
-            "list": result,
-            "pagecount": data.get("pagecount", 1)
-        }
-
-    def searchContent(self, key, quick=False, pg=1):
-        result = []
-        max_page = 1
-
-        with ThreadPoolExecutor(max_workers=20) as executor:
-            futures = []
-
-            for source_key, source in self.sources.items():
-                futures.append(
-                    executor.submit(
-                        self.search_one,
-                        source_key,
-                        source,
-                        key,
-                        pg
-                    )
-                )
-
-            for future in as_completed(futures):
-                try:
-                    data = future.result()
-
-                    result.extend(data["list"])
-
-                    if data["pagecount"] > max_page:
-                        max_page = data["pagecount"]
-
-                except:
-                    pass
-
-        return {
-            "list": result,
-            "page": pg,
-            "pagecount": max_page,
-            "limit": 40,
-            "total": 9999
-        }
-
-    def playerContent(self, flag, id, vipFlags):
-        return {
-            "parse": 0,
-            "playUrl": "",
-            "url": id,
-            "header": self.headers
-        }
-
-    def localProxy(self, param):
-        return [200, "text/plain", "ok"]
-
+    async def run(self):
+        """启动聚合任务"""
+        async with aiohttp.ClientSession() as session:
+            tasks = [self.process_source(session, src) for src in self.sources]
+            await asyncio.gather(*tasks)
+        
+        # 去重处理（基于标题）
+        df = pd.DataFrame(self.results)
+        if not df.empty:
+            df.drop_duplicates(subset=['title'], inplace=True)
+            print(df.to_markdown(index=False))
+        else:
+            print("No data collected.")
 
 if __name__ == "__main__":
-    Spider().run()
+    aggregator = NetAggregator(concurrency=5)
+    asyncio.run(aggregator.run())
